@@ -1,0 +1,35 @@
+name: Test ZipMyMess
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install zip on Ubuntu
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y zip
+
+      - name: Install zip on macOS
+        if: runner.os == 'macOS'
+        run: command -v zip
+
+      - name: Install zip on Windows
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: choco install zip -y
+
+      - name: Run tests
+        shell: bash
+        run: bash tests/test.sh
