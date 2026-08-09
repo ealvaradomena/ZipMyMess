@@ -112,13 +112,19 @@ coverage/
 
 ### 1. Download and inspect the script
 
-Download the `zipmymess` file from this repository or from the `v1.0.0` GitHub release.
+Download the `zipmymess` file from the **Assets** section of the latest GitHub release and save it to your Downloads folder.
 
 **Before installing it, open the file and read it.** ZipMyMess is intentionally a plain-text Bash script so its behavior is visible.
 
 ### 2. Put it in `~/bin`
 
-On macOS, Linux, or Git Bash on Windows:
+Open a terminal and move to your Downloads folder:
+
+```bash
+cd ~/Downloads
+```
+
+Then create `~/bin`, copy the script there, and make it executable:
 
 ```bash
 mkdir -p ~/bin
@@ -128,14 +134,30 @@ chmod +x ~/bin/zipmymess
 
 ### 3. Put `~/bin` on your PATH if necessary
 
-For zsh:
+The configuration file depends on your shell and operating system.
+
+#### macOS with zsh
 
 ```bash
 echo 'export PATH="$HOME/bin:$PATH"' >> ~/.zshrc
 source ~/.zshrc
 ```
 
-For Bash / Git Bash:
+#### macOS with Bash
+
+```bash
+echo 'export PATH="$HOME/bin:$PATH"' >> ~/.bash_profile
+source ~/.bash_profile
+```
+
+#### Linux with Bash
+
+```bash
+echo 'export PATH="$HOME/bin:$PATH"' >> ~/.bashrc
+source ~/.bashrc
+```
+
+#### Windows with Git Bash
 
 ```bash
 echo 'export PATH="$HOME/bin:$PATH"' >> ~/.bashrc
@@ -148,6 +170,14 @@ Verify:
 which zipmymess
 zipmymess --version
 ```
+
+You should see the path to the installed script and:
+
+```text
+ZipMyMess 1.0.0
+```
+
+Open a new terminal and run the verification commands once more to confirm that the PATH change persists.
 
 ## Usage
 
