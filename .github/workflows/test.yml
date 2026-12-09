@@ -29,7 +29,7 @@ jobs:
         run: bash tests/test.sh
       - name: Run Unicode tests
         shell: bash
-        run: python tests/test_unicode.py
+        run: ZMM_TEST_BASH="$(cygpath -w "$BASH" 2>/dev/null || printf "%s" "$BASH")" python tests/test_unicode.py
       - name: Run Linux regression tests
         if: runner.os == 'Linux'
         shell: bash

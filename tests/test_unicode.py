@@ -1,4 +1,5 @@
 import os, pathlib, subprocess, tempfile, unicodedata, zipfile, sys
+bash = os.environ.get("ZMM_TEST_BASH", "bash")
 script = pathlib.Path(__file__).resolve().parent.parent / 'zipmymess'
 normalize = lambda s: unicodedata.normalize('NFC', s)
 names = ['résumé.md', '日本語.txt', 'análisis estadístico/regresión.R', "日本語 O'Brien.py", 'source files/my script.py', 'price $100.py']
@@ -10,7 +11,7 @@ with tempfile.TemporaryDirectory() as d:
         f = p / name
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_bytes(str(i).encode())
-    subprocess.run(['bash', str(script)], cwd=p, check=True)
+    subprocess.run([bash, str(script)], cwd=p, check=True)
     with zipfile.ZipFile(p / 'zipmymess.zip') as z:
         assert z.testzip() is None
         for name in ['wd_view.txt', 'ZIPMYMESS_FILE_MAP.txt']:
@@ -20,7 +21,7 @@ with tempfile.TemporaryDirectory() as d:
         # Only evaluate trusted fixture paths emitted by the script under test.
         # Pass UTF-8 bytes via stdin, not Windows process arguments.
         decoded = subprocess.check_output(
-            ['bash', '-c', 'while IFS= read -r line; do eval "set -- $line"; printf "%s\\0" "$1"; done'],
+            [bash, '-c', 'while IFS= read -r line; do eval "set -- $line"; printf "%s\\0" "$1"; done'],
             input=('\n'.join(lines) + '\n').encode('utf-8'),
         ).decode('utf-8').split('\0')[:-1]
         assert set(map(normalize, decoded)) == set(map(normalize, names)), decoded
