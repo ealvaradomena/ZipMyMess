@@ -1,235 +1,216 @@
 #!/usr/bin/env bash
-
-# ZipMyMess
-# Save tokens and processing time by giving your LLM only the code it needs.
-#
-# Usage:
-#   zipmymess
-#   zipmymess --help
-#   zipmymess --version
-
+# ZipMyMess — compact source snapshots for AI-assisted development.
 set -e
-
-VERSION="1.0.0"
-archive_name="zipmymess.zip"
-bundle_name="zipmymess"
-
-show_help() {
-  cat <<'EOF'
-ZipMyMess
-
-Save tokens and processing time by giving your LLM only the code it needs.
-
-Usage:
-  zipmymess
-  zipmymess --help
-  zipmymess --version
-
-What it does:
-  Packages common source, configuration, markup, and documentation files
-  from the current working directory into zipmymess.zip while preserving
-  their original relative directory structure.
-
-Security:
-  - Runs locally.
-  - Makes no network requests.
-  - Does not include .env files by default.
-  - Does not modify or delete source files.
-  - Replaces an existing zipmymess.zip in the current directory.
-  - Filtering does NOT guarantee that included files contain no secrets.
-
-Always inspect the archive before sharing it.
-EOF
+set -o pipefail
+# Preserve UTF-8 bytes in path metadata; sort bytewise below.
+VERSION=1.4.0
+fail() { printf 'ZipMyMess: %s\n' "$*" >&2; exit 1; }
+# ASCII paths retain the existing shell-escaped representation. For other
+# paths, quote bytes without Bash 3.2's multibyte printf %q behavior.
+escape_path() {
+ local LC_ALL=C value=$1 i oct ch
+ case "$value" in
+  *[!\ -~]*)
+   value=${value//\\/\\\\}
+   value=${value//\'/\\\'}
+   value=${value//$'\n'/\\n}
+   value=${value//$'\r'/\\r}
+   value=${value//$'\t'/\\t}
+   # Escape remaining ASCII control bytes without splitting UTF-8.
+   if [[ "$value" == *[[:cntrl:]]* ]]; then
+    for ((i=1; i<=127; i++)); do
+     [ "$i" -lt 32 ] || [ "$i" -eq 127 ] || continue
+     printf -v oct '%03o' "$i"
+     printf -v ch '%b' "\\$oct"
+     value=${value//"$ch"/\\$oct}
+    done
+   fi
+   printf "\$'%s'" "$value";;
+  *) printf '%q' "$value";;
+ esac
 }
-
-case "${1:-}" in
-  --help|-h)
-    show_help
-    exit 0
-    ;;
-  --version|-v)
-    echo "ZipMyMess $VERSION"
-    exit 0
-    ;;
-  "")
-    ;;
-  *)
-    echo "Unknown option: $1" >&2
-    echo "Run 'zipmymess --help' for usage." >&2
-    exit 2
-    ;;
+if [ "$#" -gt 1 ]; then fail 'Expected at most one argument.'; fi
+case "${1-}" in
+ --version|-v) echo "ZipMyMess $VERSION"; exit 0;;
+ --help|-h) cat <<'HELP'
+Usage: zmm (or zipmymess) [--help|--version]
+Packages selected source files into zipmymess.zip in the current directory.
+ZIPMYMESS_EXTRA_EXCLUDES: colon-separated literal directory basenames.
+ZIPMYMESS_EXTRA_FILE_EXCLUDES: colon-separated filename glob patterns.
+ZIPMYMESS_MAX_FILES: 5000
+ZIPMYMESS_MAX_FILE_BYTES: 10000000
+ZIPMYMESS_MAX_TOTAL_BYTES: 100000000
+Inspect archives before sharing: filename filters cannot guarantee secrecy.
+HELP
+ exit 0;;
+ '') [ "$#" -eq 0 ] || fail 'Empty argument';;
+ *) fail "Unknown argument: $1";;
 esac
-
-# Check dependencies before touching output.
-for command_name in find sed sort awk cp mkdir zip mktemp du; do
-  if ! command -v "$command_name" >/dev/null 2>&1; then
-    echo "ZipMyMess requires '$command_name', but it was not found." >&2
-    exit 1
-  fi
+for cmd in find sort cp mkdir mktemp wc mv rm head grep tr xargs cmp uname; do command -v "$cmd" >/dev/null || fail "Missing dependency: $cmd"; done
+case "$(uname -s)" in
+ Linux) command -v bsdtar >/dev/null || fail 'Missing dependency: bsdtar (install libarchive-tools or your distribution equivalent)';;
+ Darwin) command -v tar >/dev/null || fail 'Missing dependency: tar';;
+ *) command -v zip >/dev/null || fail 'Missing dependency: zip';;
+esac
+for var in ZIPMYMESS_MAX_FILES ZIPMYMESS_MAX_FILE_BYTES ZIPMYMESS_MAX_TOTAL_BYTES; do
+ case "$var" in ZIPMYMESS_MAX_FILES) default=5000;; ZIPMYMESS_MAX_FILE_BYTES) default=10000000;; *) default=100000000;; esac
+ value=${!var-$default}
+ case "$value" in ''|*[!0-9]*|0*) fail "$var must be a positive decimal integer without leading zeros";; esac
+ [ "${#value}" -le 15 ] || fail "$var is too large"
+ printf -v "$var" '%s' "$value"
 done
-
-echo "Zipping your mess..."
-
-# ZipMyMess only overwrites its own archive; source files are never deleted.
-rm -f "$archive_name"
-
-# Measure the project before creating temporary packaging files.
-wd_kb=$(du -sk . | awk '{print $1}')
-wd_bytes=$((wd_kb * 1024))
-
-# Build outside the project tree to avoid deleting or packaging project content.
-temp_root=$(mktemp -d)
-bundle_dir="$temp_root/$bundle_name"
-
-cleanup() {
-  rm -rf "$temp_root"
+extra_dirs=(); extra_files=()
+parse_patterns() {
+ local raw=$1 kind=$2 part
+ [ -n "$raw" ] || return 0
+ case "$raw" in :*|*:|*::*|*/*|*$'\n'*|*$'\r'*) fail "Malformed custom $kind exclusions";; esac
+ while :; do
+  part=${raw%%:*}
+  case "$part" in .|..) fail 'Invalid exclusion basename';; esac
+  if [ "$kind" = directory ]; then extra_dirs+=("$part"); else
+   # Reject unbalanced bracket expressions rather than silently ignoring them.
+   case "$part" in *'['*) case "$part" in *'['*']'*) ;; *) fail 'Unclosed bracket in filename pattern';; esac;; esac
+   extra_files+=("$part")
+  fi
+  [ "$raw" != "$part" ] || break
+  raw=${raw#*:}
+ done
 }
-trap cleanup EXIT INT TERM
-
-mkdir -p "$bundle_dir"
-
-# Select source-like files and prune common dependencies, caches, and outputs.
-find . \
-  -type d \
-  \( \
-    -name ".git" -o \
-    -name ".Rproj.user" -o \
-    -name "node_modules" -o \
-    -name "__pycache__" -o \
-    -name ".pytest_cache" -o \
-    -name ".mypy_cache" -o \
-    -name ".ruff_cache" -o \
-    -name ".cache" -o \
-    -name ".quarto" -o \
-    -name "_site" -o \
-    -name ".venv" -o \
-    -name "venv" -o \
-    -name "renv" -o \
-    -name "dist" -o \
-    -name "build" -o \
-    -name "target" -o \
-    -name "vendor" -o \
-    -name "coverage" -o \
-    -name ".next" -o \
-    -name ".nuxt" -o \
-    -name ".parcel-cache" \
-  \) -prune \
-  -o \
-  -type f \
-  \( \
-    -iname "*.r" -o -iname "*.rmd" -o -iname "*.qmd" -o -iname "*.rnw" -o \
-    -iname "*.py" -o -iname "*.pyw" -o -iname "*.ipynb" -o -iname "*.jl" -o \
-    -iname "*.lua" -o -iname "*.rb" -o -iname "*.php" -o -iname "*.pl" -o \
-    -iname "*.pm" -o -iname "*.java" -o -iname "*.kt" -o -iname "*.kts" -o \
-    -iname "*.scala" -o -iname "*.groovy" -o -iname "*.go" -o -iname "*.rs" -o \
-    -iname "*.swift" -o -iname "*.c" -o -iname "*.h" -o -iname "*.cc" -o \
-    -iname "*.cpp" -o -iname "*.cxx" -o -iname "*.hpp" -o -iname "*.cs" -o \
-    -iname "*.js" -o -iname "*.mjs" -o -iname "*.cjs" -o -iname "*.ts" -o \
-    -iname "*.tsx" -o -iname "*.jsx" -o -iname "*.vue" -o -iname "*.svelte" -o \
-    -iname "*.css" -o -iname "*.scss" -o -iname "*.sass" -o -iname "*.less" -o \
-    -iname "*.html" -o -iname "*.htm" -o -iname "*.xml" -o -iname "*.svg" -o \
-    -iname "*.yml" -o -iname "*.yaml" -o -iname "*.json" -o -iname "*.jsonc" -o \
-    -iname "*.toml" -o -iname "*.ini" -o -iname "*.cfg" -o -iname "*.conf" -o \
-    -iname "*.properties" -o -iname "*.env.example" -o \
-    -iname "*.sh" -o -iname "*.bash" -o -iname "*.zsh" -o -iname "*.fish" -o \
-    -iname "*.bat" -o -iname "*.cmd" -o -iname "*.ps1" -o \
-    -iname "*.sql" -o -iname "*.graphql" -o -iname "*.gql" -o -iname "*.proto" -o \
-    -iname "*.md" -o -iname "*.mdx" -o -iname "*.txt" -o -iname "*.rst" -o \
-    -iname "*.tex" -o \
-    -iname "Dockerfile" -o -iname "Dockerfile.*" -o -iname "Makefile" -o \
-    -iname "Procfile" -o -iname "Gemfile" -o -iname "Rakefile" -o \
-    -iname "Vagrantfile" -o -iname "CMakeLists.txt" -o \
-    -iname "requirements.txt" -o -iname "environment.yml" -o \
-    -iname "environment.yaml" -o -iname "renv.lock" -o -iname "package.json" -o \
-    -iname "package-lock.json" -o -iname "pnpm-lock.yaml" -o -iname "yarn.lock" -o \
-    -iname "pyproject.toml" -o -iname "Pipfile" -o -iname "Pipfile.lock" -o \
-    -iname "poetry.lock" -o -iname "Cargo.toml" -o -iname "Cargo.lock" -o \
-    -iname "go.mod" -o -iname "go.sum" -o \
-    -iname ".gitignore" -o -iname ".gitattributes" -o -iname ".editorconfig" -o \
-    -iname ".npmrc" -o -iname ".nvmrc" -o -iname ".prettierrc" -o \
-    -iname ".prettierignore" -o -iname ".eslintrc" -o -iname ".eslintignore" -o \
-    -iname ".Rprofile" -o -iname ".Rbuildignore" \
-  \) \
-  ! -name "$archive_name" \
-  -print |
-  sed 's|^\./||' |
-  sort > "$bundle_dir/ZIPMYMESS_FILE_MAP.txt"
-
-# Copy selected files while preserving relative paths.
-file_count=0
-while IFS= read -r file; do
-  [ -z "$file" ] && continue
-  mkdir -p "$bundle_dir/$(dirname "$file")"
-  cp "$file" "$bundle_dir/$file"
-  file_count=$((file_count + 1))
-done < "$bundle_dir/ZIPMYMESS_FILE_MAP.txt"
-
-# Give the receiving human or LLM a concise description of the archive.
-cat > "$bundle_dir/ZIPMYMESS_README.txt" <<EOF
-ZipMyMess
-
-Purpose:
-Compact, structure-preserving repository snapshot for AI-assisted code inspection.
-
-Source directory:
-$(pwd)
-
-Files included:
-$file_count
-
-ZIPMYMESS_FILE_MAP.txt contains the exact original relative path for every
-included source file.
-
-IMPORTANT SECURITY WARNING:
-ZipMyMess filters by file type and directory name. This does NOT guarantee
-that included files contain no secrets. Inspect this archive before sharing it.
-EOF
-
-# Create zipmymess.zip with zipmymess/ as the top-level archive directory.
-(
-  cd "$temp_root"
-  zip -qr "$OLDPWD/$archive_name" "$bundle_name"
-)
-
-# Measure the archive using commands available on macOS and Git Bash.
-zip_kb=$(du -sk "$archive_name" | awk '{print $1}')
-zip_bytes=$((zip_kb * 1024))
-
-# Calculate the practical size reduction.
-read relative_pct reduction_pct size_factor <<< "$(
-  awk -v wd="$wd_bytes" -v rv="$zip_bytes" 'BEGIN {
-    if (wd > 0 && rv > 0) {
-      printf "%.2f %.2f %.1f", (rv / wd) * 100, 100 - ((rv / wd) * 100), wd / rv
-    } else {
-      printf "0.00 0.00 0.0"
-    }
-  }'
-)"
-
-# Convert bytes to compact human-readable units.
-human_size() {
-  awk -v bytes="$1" 'BEGIN {
-    split("B KB MB GB TB", units, " ")
-    size = bytes
-    unit = 1
-    while (size >= 1024 && unit < 5) {
-      size /= 1024
-      unit++
-    }
-    if (unit == 1) printf "%.0f %s", size, units[unit]
-    else printf "%.1f %s", size, units[unit]
-  }'
-}
-
-wd_human=$(human_size "$wd_bytes")
-zip_human=$(human_size "$zip_bytes")
-
-echo
-printf "%-20s %s\n" "Files included:" "$file_count"
-printf "%-20s %s\n" "Working directory:" "$wd_human"
-printf "%-20s %s\n" "ZipMyMess ZIP:" "$zip_human"
-printf "%-20s %s\n" "Relative size:" "${relative_pct}%"
-printf "%-20s %s\n" "Reduction:" "${reduction_pct}%"
-printf "%-20s %s\n" "Size factor:" "${size_factor}x smaller"
-echo
-echo "Done: $archive_name"
+parse_patterns "${ZIPMYMESS_EXTRA_EXCLUDES-}" directory
+parse_patterns "${ZIPMYMESS_EXTRA_FILE_EXCLUDES-}" file
+for name in wd_view.txt ZIPMYMESS_FILE_MAP.txt ZIPMYMESS_README.txt; do
+ [ ! -e "$name" ] && [ ! -L "$name" ] || fail "Reserved metadata path exists: $name"
+done
+[ ! -L zipmymess.zip ] || fail 'Output archive is a symbolic link'
+[ ! -e zipmymess.zip ] || [ -f zipmymess.zip ] || fail 'Output path is not a regular file'
+root=$(pwd -P)
+temp=$(mktemp -d) || fail 'Cannot create staging directory'
+pending=''
+cleanup() { rm -rf -- "$temp"; if [ -n "$pending" ]; then rm -f -- "$pending"; fi; }
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+bundle=$temp/zipmymess
+mkdir "$bundle"
+# Prune sensitive names before inventory, and generated directories before descent.
+security_dirs=(.ssh .aws .azure .kube)
+prune_dirs=(.git .rproj.user output outputs artifacts logs log tmp temp cache caches node_modules __pycache__ .pytest_cache .mypy_cache .ruff_cache .cache .quarto _freeze _site .venv venv pyenv dist build target vendor coverage .next .nuxt .parcel-cache _patchmymess .svn .hg _book .tox .nox .hypothesis .ipynb_checkpoints .gradle .dart_tool .svelte-kit .turbo .terraform .terragrunt-cache __macosx)
+expr=( -o -iname '.env' -o -iname '.env.*' -o -iname '*.env' -o -iname '*.pem' -o -iname '*.key' -o -iname '*.p12' -o -iname '*.pfx' -o -iname '*.jks' -o -iname 'credentials.json' -o -iname 'secrets.json' -o -iname 'secrets.yml' -o -iname 'secrets.yaml' -o -iname 'service-account*.json' -o -iname '*.tfvars' -o -iname '*.tfvars.json' -o -iname '*.tfstate*' -o -iname '.npmrc' -o -iname '.netrc' -o -iname '.pypirc' -o -iname '.git-credentials' -o -iname '.gitconfig' -o -iname 'kubeconfig' -o -iname 'id_rsa' -o -iname 'id_ed25519' -o -iname 'id_ecdsa' -o -iname 'id_dsa' -o -iname '*.kdbx' -o -iname '*.kdb' -o -iname '.bash_history' -o -iname '.zsh_history' -o -iname '.rhistory' -o -iname '.python_history' ); for name in "${security_dirs[@]}" "${prune_dirs[@]}"; do expr+=( -o -iname "$name" ); done
+for name in "${extra_dirs[@]}"; do
+ # Escape glob metacharacters for literal find basename matching.
+ name=${name//\\/\\\\}; name=${name//\*/\\*}; name=${name//\?/\\?}; name=${name//\[/\\[}
+ expr+=( -o -name "$name" )
+done
+find . \( -type d \( -false "${expr[@]}" -o -path '*/.config/gcloud' -o -path '*/renv/library' -o -path '*/renv/staging' -o -path '*/renv/cache' -o -path '*/renv/sandbox' \) -print0 -prune \) -o -print0 > "$temp/paths" || fail 'Filesystem traversal failed'
+count=0; total=0
+: > "$temp/selected"
+# Use batched GNU operations when supported; retain portable fallback.
+fast=0
+prefer_tar=0
+if command -v stat >/dev/null && stat -c %s "$temp/selected" >/dev/null 2>&1 && cp --help 2>/dev/null | grep -- --parents >/dev/null; then fast=1
+elif command -v stat >/dev/null && command -v tar >/dev/null && stat -f %z "$temp/selected" >/dev/null 2>&1; then
+ # BSD stat and tar support NUL-delimited lists; probe before using them.
+ printf './selected\0' > "$temp/probe-list"
+ if (cd "$temp" && tar -cf "$temp/probe.tar" --null -T "$temp/probe-list") >/dev/null 2>&1; then fast=2; fi
+fi
+# On Windows, prefer the faster tar pipeline if its required options work.
+case "$(uname -s)" in
+ MINGW*|MSYS*|CYGWIN*)
+  if [ "$fast" = 1 ] && command -v tar >/dev/null; then
+   printf './selected\0' > "$temp/probe-list"
+   mkdir "$temp/probe-copy"
+   if (cd "$temp" && tar -cf - --null -T "$temp/probe-list" | (cd "$temp/probe-copy" && tar -xf -)) >/dev/null 2>&1 && [ -f "$temp/probe-copy/selected" ]; then prefer_tar=1; fi
+  fi;;
+esac
+: > "$temp/inventory"; : > "$temp/map"
+exec 4>> "$temp/selected" 5>> "$temp/map" 6>> "$temp/inventory"
+while IFS= read -r -d '' path; do
+ [ "$path" != . ] || continue
+ rel=${path#./}; base=${rel##*/}; lower=$base
+ case "$base" in *[A-Z]*) lower=$(printf '%s.' "$base" | tr '[:upper:]' '[:lower:]'); lower=${lower%.};; esac
+ case "$lower" in .env.example|*.env.example|.env.sample|.env.template|credentials.example.json|secrets.example.json|*.tfvars.example) template=1;; *) template=0;; esac
+ case "$lower" in .ssh|.aws|.azure|.kube|*.pem|*.key|*.p12|*.pfx|*.jks|id_rsa|id_ed25519|id_ecdsa|id_dsa|.netrc|.npmrc|.pypirc|.git-credentials|.gitconfig|credentials.json|secrets.json|secrets.yml|secrets.yaml|service-account*.json|*.tfvars.json|*.tfstate|*.tfstate.*|kubeconfig|.bash_history|.zsh_history|.rhistory|.python_history|*.kdbx|*.kdb) continue;; esac
+ case "$rel" in */.config/gcloud|.config/gcloud|zipmymess.zip) continue;; esac
+ if [ "$template" = 0 ]; then case "$lower" in .env|.env.*|*.env|*.tfvars) continue;; esac; fi
+ status=excluded
+ if [ -L "$path" ]; then status=symlink
+ elif [ -d "$path" ]; then
+  status=directory
+  [ "$template" = 0 ] || continue
+  for name in "${prune_dirs[@]}"; do [ "$lower" != "$name" ] || status=pruned; done
+  for name in "${extra_dirs[@]}"; do [ "$base" != "$name" ] || status=pruned; done
+  case "$rel" in */renv/library|renv/library|*/renv/staging|renv/staging|*/renv/cache|renv/cache|*/renv/sandbox|renv/sandbox) status=pruned;; esac
+ elif [ -f "$path" ]; then
+  selected=0
+  case "$lower" in
+   *.r|*.rmd|*.rnw|*.qmd|*.py|*.pyw|*.ipynb|*.jl|*.lua|*.rb|*.php|*.pl|*.pm|*.java|*.kt|*.kts|*.scala|*.groovy|*.go|*.rs|*.swift|*.c|*.h|*.cc|*.cpp|*.cxx|*.hpp|*.cs|*.js|*.mjs|*.cjs|*.ts|*.tsx|*.jsx|*.vue|*.svelte|*.css|*.scss|*.sass|*.less|*.html|*.htm|*.xml|*.svg|*.yml|*.yaml|*.json|*.jsonc|*.toml|*.ini|*.cfg|*.conf|*.properties|*.sh|*.bash|*.zsh|*.fish|*.bat|*.cmd|*.ps1|*.sql|*.graphql|*.gql|*.proto|*.md|*.mdx|*.txt|*.rst|*.tex) selected=1;;
+   *.do|*.ado|*.sas|*.m|*.stan|*.bug|*.jags|*.pyi|*.hs|*.lhs|*.ml|*.mli|*.fs|*.fsx|*.ex|*.exs|*.erl|*.hrl|*.clj|*.cljs|*.cljc|*.lisp|*.scm|*.rkt|*.dart|*.zig|*.nim|*.vb|*.vbs|*.pas|*.f|*.f90|*.f95|*.asm|*.s|*.sol|*.tcl|*.hh|*.hxx|*.inl|*.mm|*.mts|*.cts|*.astro|*.wat|*.jinja|*.jinja2|*.j2|*.hbs|*.mustache|*.ejs|*.njk|*.liquid|*.tf|*.hcl|*.nix|*.bicep|*.cmake|*.gradle|*.mk|*.bazel|*.bzl|*.bib|*.cls|*.sty|*.bst|*.typ|*.org|*.adoc|*.ttl|*.rdf|*.owl|*.n3|*.nt|*.trig|*.jsonld|*.sparql|*.rq|*.cypher|*.cql|*.shacl|*.pq|*.dax|*.fx|*.tmdl|*.pbip|*.feature|*.robot|*.dot|*.gv|*.mmd|*.mermaid|*.puml|*.plantuml) selected=1;;
+   dockerfile|dockerfile.*|makefile|procfile|gemfile|rakefile|vagrantfile|renv.lock|yarn.lock|pipfile|pipfile.lock|poetry.lock|cargo.lock|go.mod|go.sum|.gitignore|.gitattributes|.editorconfig|.nvmrc|.prettierrc|.prettierignore|.eslintrc|.eslintignore|.rprofile|.rbuildignore|readme|license|licence|copying|notice|changelog|contributing|authors|install|security|description|namespace|.cursorrules|.aiderignore|gnumakefile|kbuild|build|workspace|justfile|jenkinsfile|containerfile|containerfile.*|.dockerignore|.python-version|.ruby-version|.node-version|.tool-versions|gemfile.lock|uv.lock|bun.lock|composer.lock|mix.lock|podfile|podfile.lock|.coveragerc|.flake8|.pylintrc|.rubocop|.watchmanconfig) selected=1;;
+   *.*) ;;
+   *) if head -c 256 "$path" | grep -aE '^#![[:space:]]*(/[^[:space:]]*/)?(env([[:space:]]+-S)?[[:space:]]+)?(bash|sh|zsh|fish|dash|ksh|python[0-9.]*|ruby|perl|node|Rscript|lua|php|awk|julia)([[:space:]]|$)' >/dev/null; then selected=1; fi;;
+  esac
+  [ "$template" = 0 ] || selected=1
+  case "$lower" in *.min.js|*.min.mjs|*.min.cjs|*.min.css|*.map|*.aux|*.toc|*.bbl|*.blg|*.fls|*.fdb_latexmk|*.synctex.gz|*.tmp|*.bak|*.swp|*.swo|*~|coverage.json|coverage.xml|lcov.info|*.tsbuildinfo) selected=0;; esac
+  for pattern in "${extra_files[@]}"; do case "$base" in $pattern) selected=0;; esac; done
+  if [ "$selected" = 1 ]; then
+   if [ "$fast" != 0 ]; then
+    count=$((count+1)); [ "$count" -le "$ZIPMYMESS_MAX_FILES" ] || fail 'ZIPMYMESS_MAX_FILES exceeded'
+    printf '%s\0' "$path" >&4
+   else
+   bytes=$(wc -c < "$path"); bytes=$((bytes + 0))
+   [ "$bytes" -le "$ZIPMYMESS_MAX_FILE_BYTES" ] || fail "Individual size limit exceeded: $(escape_path "$rel")"
+   count=$((count+1)); total=$((total+bytes))
+   [ "$count" -le "$ZIPMYMESS_MAX_FILES" ] || fail 'ZIPMYMESS_MAX_FILES exceeded'
+   [ "$total" -le "$ZIPMYMESS_MAX_TOTAL_BYTES" ] || fail 'ZIPMYMESS_MAX_TOTAL_BYTES exceeded'
+   case "$rel" in */*) mkdir -p "$bundle/${rel%/*}";; esac
+   cp -- "$path" "$bundle/$rel"
+   copied=$(wc -c < "$bundle/$rel"); [ "$copied" -eq "$bytes" ] || fail 'Source size changed during copying'
+   fi
+   { escape_path "$rel"; printf '\n'; } >&5; status=included
+  fi
+ fi
+ { escape_path "$rel"; printf '\t%s\n' "$status"; } >&6
+done < "$temp/paths"
+exec 4>&- 5>&- 6>&-
+if [ "$fast" != 0 ] && [ "$count" -gt 0 ]; then
+ if [ "$fast" = 1 ]; then stat_args=(-c %s --); else stat_args=(-f %z); fi
+ xargs -0 stat "${stat_args[@]}" < "$temp/selected" > "$temp/sizes" || fail 'Source size inspection failed'
+ exec 3< "$temp/sizes"
+ while IFS= read -r -d '' path; do
+  IFS= read -r bytes <&3 || fail 'Missing source size'
+  [ "$bytes" -le "$ZIPMYMESS_MAX_FILE_BYTES" ] || fail "Individual size limit exceeded: $(escape_path "$path")"
+  total=$((total+bytes)); [ "$total" -le "$ZIPMYMESS_MAX_TOTAL_BYTES" ] || fail 'ZIPMYMESS_MAX_TOTAL_BYTES exceeded'
+ done < "$temp/selected"
+ exec 3<&-
+ if [ "$fast" = 1 ] && [ "$prefer_tar" = 0 ]; then
+  xargs -0 cp --parents -t "$bundle" -- < "$temp/selected" || fail 'Batch copying failed'
+ else
+  tar -cf - --null -T "$temp/selected" | (cd "$bundle" && tar -xf -) || fail 'Batch copying failed'
+ fi
+ (cd "$bundle" && xargs -0 stat "${stat_args[@]}" < "$temp/selected") > "$temp/copied-sizes" || fail 'Copied size inspection failed'
+ cmp -s "$temp/sizes" "$temp/copied-sizes" || fail 'Source size changed during copying'
+fi
+LC_ALL=C sort "$temp/map" > "$bundle/ZIPMYMESS_FILE_MAP.txt"
+{ printf 'ZipMyMess working directory view (shell-escaped relative paths)\n'; LC_ALL=C sort "$temp/inventory"; } > "$bundle/wd_view.txt"
+cat > "$bundle/ZIPMYMESS_README.txt" <<README
+ZipMyMess $VERSION
+Files included: $count
+Source payload: $total bytes
+File map and inventory use Bash shell-escaped project-relative paths.
+Custom directory exclusions: ${#extra_dirs[@]} patterns
+Custom file exclusions: ${#extra_files[@]} patterns
+Inspect this archive before sharing. Filename filtering cannot guarantee secrecy.
+README
+pending=$(mktemp "$root/.zipmymess-pending.XXXXXXXX")
+rm -- "$pending"
+case "$(uname -s)" in
+ Linux) (cd "$temp" && bsdtar --format zip -cf "$pending" zipmymess);;
+ Darwin) (cd "$temp" && COPYFILE_DISABLE=1 tar --format zip -cf "$pending" zipmymess);;
+ *) (cd "$temp" && zip -q -r "$pending" zipmymess);;
+esac
+# Info-ZIP may append .zip when the supplied name has no extension; the random suffix is an extension.
+[ -f "$pending" ] || fail 'Archive creation failed'
+zip_bytes=$(wc -c < "$pending")
+mv -f -- "$pending" "$root/zipmymess.zip"
+pending=''
+printf 'Files included: %s\nSource payload: %s bytes\nArchive size: %s bytes\nComplete: zipmymess.zip\n' "$count" "$total" "$zip_bytes"

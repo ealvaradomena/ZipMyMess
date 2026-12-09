@@ -1,35 +1,38 @@
 name: Test ZipMyMess
-
 on:
   push:
   pull_request:
-
 jobs:
   test:
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-
     runs-on: ${{ matrix.os }}
-
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Install zip on Ubuntu
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install Linux dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y zip
-
-      - name: Install zip on macOS
+        run: sudo apt-get update && sudo apt-get install -y zip libarchive-tools
+      - name: Verify macOS tar
         if: runner.os == 'macOS'
-        run: command -v zip
-
+        run: tar --version
       - name: Install zip on Windows
         if: runner.os == 'Windows'
         shell: powershell
         run: choco install zip -y
-
-      - name: Run tests
+      - name: Run smoke tests
         shell: bash
         run: bash tests/test.sh
+      - name: Run Unicode tests
+        shell: bash
+        run: python tests/test_unicode.py
+      - name: Run Linux regression tests
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          bash tests/test_regression.sh
+          python tests/test_extended.py
